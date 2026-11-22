@@ -52,10 +52,10 @@ A model-independent, production-grade audio translation and speech-to-text REST 
 ## 📁 Directory Structure
 
 ```
+.github/
+└── workflows/
+    └── ci.yml                                        # GitHub Actions CI/CD Pipeline (Repository Root)
 universal-audio-translation/
-├── .github/
-│   └── workflows/
-│       └── ci.yml                                    # GitHub Actions CI/CD Pipeline
 ├── .env.example                                      # Environment variables template
 ├── .env                                              # Local environment configuration
 ├── .gitignore                                        # Git ignore configuration
