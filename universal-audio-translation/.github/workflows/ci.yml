@@ -1,0 +1,144 @@
+name: CI/CD Pipeline - Universal Audio Translation
+
+"on":
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # =========================================================================
+  # Stage 1: Run Automated Test Suite
+  # =========================================================================
+  test:
+    name: Run Automated Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Determine Project Root
+        id: proj
+        run: |
+          if [ -f "requirements.txt" ]; then
+            echo "dir=." >> $GITHUB_OUTPUT
+          elif [ -f "universal-audio-translation/requirements.txt" ]; then
+            echo "dir=universal-audio-translation" >> $GITHUB_OUTPUT
+          else
+            echo "dir=." >> $GITHUB_OUTPUT
+          fi
+
+      - name: Install Dependencies
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest-cov
+
+      - name: Run Pytest Suite
+        working-directory: ${{ steps.proj.outputs.dir }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEFAULT_AUDIO_PROVIDER: gemini
+          GEMINI_MODEL: gemini-3.1-flash-lite
+        run: |
+          pytest -c pytest.ini tests -v --junitxml=test-results.xml --cov=app --cov-report=xml --cov-report=term
+
+      - name: Publish Test Results Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            ${{ steps.proj.outputs.dir }}/test-results.xml
+            ${{ steps.proj.outputs.dir }}/coverage.xml
+          retention-days: 14
+
+  # =========================================================================
+  # Stage 2: Build Application Code & Publish Artifacts to GitHub
+  # =========================================================================
+  build:
+    name: Build Application & Publish Artifacts
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Determine Project Root
+        id: proj
+        run: |
+          if [ -f "requirements.txt" ]; then
+            echo "dir=." >> $GITHUB_OUTPUT
+          elif [ -f "universal-audio-translation/requirements.txt" ]; then
+            echo "dir=universal-audio-translation" >> $GITHUB_OUTPUT
+          else
+            echo "dir=." >> $GITHUB_OUTPUT
+          fi
+
+      - name: Install Build Tools
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
+
+      - name: Build Python Distribution Package (Wheel and Sdist)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          python -m build
+
+      - name: Create Production Deployment Bundle
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          mkdir -p release-bundle
+          # Package deployable application archive excluding developer artifacts
+          tar --exclude='./.git' \
+              --exclude='./.github' \
+              --exclude='./.venv' \
+              --exclude='./.pytest_cache' \
+              --exclude='./__pycache__' \
+              --exclude='*/__pycache__*' \
+              --exclude='./*.pyc' \
+              --exclude='./.env' \
+              --exclude='./build' \
+              --exclude='./dist' \
+              --exclude='./tests' \
+              --exclude='./release-bundle' \
+              -czvf release-bundle/universal-audio-translation-app.tar.gz .
+          # Copy compiled wheel and source distribution into release bundle
+          cp dist/* release-bundle/
+          ls -la release-bundle/
+
+      - name: Verify Docker Container Build
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          docker build -t universal-audio-translation:${{ github.sha }} -t universal-audio-translation:latest .
+
+      - name: Publish Application Artifacts to GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: universal-audio-translation-build-${{ github.sha }}
+          path: ${{ steps.proj.outputs.dir }}/release-bundle/
+          retention-days: 30
+          if-no-files-found: error
