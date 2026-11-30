@@ -99,14 +99,12 @@ async def websocket_live_audio(
 
         async def send_events_to_client():
             """Reads queued translation and error events and writes to the WebSocket."""
-            while not stop_requested.is_set():
+            while True:
                 try:
-                    event = await asyncio.wait_for(session.event_queue.get(), timeout=0.5)
+                    event = await session.event_queue.get()
                     await websocket.send_json(event.model_dump())
                     if isinstance(event, LiveSessionEndedEvent):
                         break
-                except asyncio.TimeoutError:
-                    continue
                 except Exception as e:
                     logger.debug("Event dispatch stopped for session %s: %s", session_id, e)
                     break
@@ -142,29 +140,33 @@ async def websocket_live_audio(
                         try:
                             data = json.loads(msg["text"])
                             if data.get("type") == "stop":
-                                logger.info("Client requested stop for session %s", session_id)
+                                logger.info(
+                                    "Client requested stop for session %s, flushing remaining audio",
+                                    session_id,
+                                )
+                                await live_manager.flush_audio_end(session_id)
                                 break
                         except json.JSONDecodeError:
                             pass
             finally:
                 stop_requested.set()
 
-        # Run both tasks concurrently until either completes
+        # Run receiver and sender
         send_task = asyncio.create_task(send_events_to_client())
         recv_task = asyncio.create_task(receive_audio_from_client())
 
-        done, pending = await asyncio.wait(
-            [send_task, recv_task],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-
+        # Wait for receiver (client sends stop or disconnects)
+        await recv_task
         stop_requested.set()
-        for task in pending:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+
+        # Close session and queue LiveSessionEndedEvent
+        if session:
+            await live_manager.close_session(session_id, reason="Session ended by client")
+
+        try:
+            await asyncio.wait_for(send_task, timeout=3.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            send_task.cancel()
 
     except WebSocketDisconnect:
         logger.info("Client disconnected WebSocket for session %s", session_id)

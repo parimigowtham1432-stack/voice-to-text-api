@@ -1,10 +1,16 @@
 /**
  * Live Audio Translation Web Client Application Logic.
+ *
+ * Implements clean separation of in-progress Live Preview and Final Translations,
+ * deduplication of overlapping sentence events, and safe end-of-audio flushing on stop.
  */
 
 let websocket = null;
 let pcmRecorder = null;
 let activeSessionId = null;
+let isStopping = false;
+let stopSafetyTimer = null;
+let lastFinalText = "";
 
 const serverUrlInput = document.getElementById("serverUrl");
 const sourceLangSelect = document.getElementById("sourceLang");
@@ -44,6 +50,9 @@ async function startStreaming() {
     const sourceLanguage = sourceLangSelect.value;
 
     btnStart.disabled = true;
+    btnStop.disabled = true;
+    isStopping = false;
+    lastFinalText = "";
     updateWsStatus(false, "Connecting to backend...");
 
     try {
@@ -73,19 +82,17 @@ async function startStreaming() {
         websocket.onerror = (err) => {
             console.error("WebSocket error:", err);
             showError("WebSocket connection failure. Ensure FastAPI backend is running.");
-            stopStreaming();
+            cleanupWebSocket();
         };
 
         websocket.onclose = (event) => {
             console.log("WebSocket closed:", event.code, event.reason);
-            updateWsStatus(false, "Disconnected");
-            stopStreaming();
+            cleanupWebSocket();
         };
 
     } catch (err) {
         showError(`Failed to connect: ${err.message}`);
-        btnStart.disabled = false;
-        btnStop.disabled = true;
+        cleanupWebSocket();
     }
 }
 
@@ -96,13 +103,14 @@ async function handleServerEvent(event) {
             console.log("Session started successfully:", activeSessionId);
             updateWsStatus(true, `Active (Session: ${activeSessionId.slice(0, 8)}...)`);
             btnStop.disabled = false;
+            lastFinalText = "";
 
             // Step 2: Initialize microphone capture and stream audio chunks
             try {
                 pcmRecorder = new PcmRecorder({
                     targetSampleRate: 16000,
                     onAudioChunk: (pcmArrayBuffer) => {
-                        if (websocket && websocket.readyState === WebSocket.OPEN) {
+                        if (websocket && websocket.readyState === WebSocket.OPEN && !isStopping) {
                             websocket.send(pcmArrayBuffer);
                         }
                     },
@@ -112,18 +120,19 @@ async function handleServerEvent(event) {
                 partialText.textContent = "Listening... start speaking now.";
             } catch (micErr) {
                 showError(`Microphone access error: ${micErr.message}. Check permissions.`);
-                stopStreaming();
+                cleanupWebSocket();
             }
             break;
 
         case "translation":
             if (event.status === "partial") {
-                // Live partial update
-                partialText.textContent = event.text;
+                // Requirement 2, 3, 4: Display partial results ONLY in Live Preview section
+                if (event.text && event.text.trim()) {
+                    partialText.textContent = event.text.trim();
+                }
             } else if (event.status === "final") {
-                // Finalized translation segment
-                partialText.textContent = "";
-                appendHistoryItem(event);
+                // Requirement 6, 7, 8: Completed translation received
+                handleFinalTranslation(event);
             }
             break;
 
@@ -132,13 +141,56 @@ async function handleServerEvent(event) {
             break;
 
         case "session_ended":
-            console.log("Session ended by server:", event.reason);
-            stopStreaming();
+            console.log("Session ended cleanly by server:", event.reason);
+            cleanupWebSocket();
             break;
 
         default:
             console.log("Unknown server event:", event);
     }
+}
+
+function handleFinalTranslation(event) {
+    const cleanText = event.text ? event.text.trim() : "";
+    if (!cleanText) return;
+
+    // Requirement 7: Deduplication and overlap handling
+    const firstItem = historyList.firstElementChild;
+    if (firstItem) {
+        const lastTextEl = firstItem.querySelector(".history-text");
+        const lastText = lastTextEl ? lastTextEl.textContent.trim() : "";
+
+        // 1. Exact duplicate sentence
+        if (cleanText === lastText) {
+            return;
+        }
+
+        // 2. Incoming text is an expanded/completed version of the previous incomplete prefix
+        if (cleanText.toLowerCase().startsWith(lastText.toLowerCase()) && cleanText.length > lastText.length) {
+            lastTextEl.textContent = cleanText;
+            if (event.original_text) {
+                const origEl = firstItem.querySelector(".history-original");
+                if (origEl) {
+                    origEl.textContent = `Spoken: "${escapeHtml(event.original_text)}"`;
+                }
+            }
+            lastFinalText = cleanText;
+            partialText.textContent = isStopping ? "" : "Listening...";
+            return;
+        }
+
+        // 3. Incoming text is a shorter prefix/subset of an already finalized sentence
+        if (lastText.toLowerCase().startsWith(cleanText.toLowerCase())) {
+            return;
+        }
+    }
+
+    // Append new completed sentence
+    appendHistoryItem(event);
+    lastFinalText = cleanText;
+
+    // Reset Live Preview for next sentence
+    partialText.textContent = isStopping ? "" : "Listening...";
 }
 
 function appendHistoryItem(event) {
@@ -167,30 +219,68 @@ function appendHistoryItem(event) {
 
 function clearHistory() {
     historyList.innerHTML = "";
+    lastFinalText = "";
 }
 
-function stopStreaming() {
-    btnStart.disabled = false;
+/**
+ * Requirement 9: Stop recording safely, flush remaining audio, and wait for pending final events.
+ */
+async function stopStreaming() {
+    if (isStopping) return;
+    isStopping = true;
+
+    btnStart.disabled = true;
     btnStop.disabled = true;
 
-    // Stop microphone
+    // 1. Stop microphone immediately to prevent any new audio from being captured
     if (pcmRecorder) {
         pcmRecorder.stop();
         pcmRecorder = null;
     }
-    updateMicStatus(false, "Microphone Idle");
+    updateMicStatus(false, "Microphone Stopped");
+    updateWsStatus(true, "Finalizing remaining translation...");
 
-    // Close WebSocket cleanly
-    if (websocket) {
-        if (websocket.readyState === WebSocket.OPEN) {
-            try {
-                websocket.send(JSON.stringify({ type: "stop" }));
-            } catch (e) {}
-            websocket.close();
+    // 2. Send stop control message to backend to flush remaining audio
+    if (websocket && websocket.readyState === WebSocket.OPEN) {
+        try {
+            websocket.send(JSON.stringify({ type: "stop" }));
+        } catch (e) {
+            console.error("Error sending stop signal:", e);
         }
+
+        // 3. Wait for pending final translation events before closing WebSocket (4s timeout)
+        stopSafetyTimer = setTimeout(() => {
+            console.log("Stop safety timeout reached, closing WebSocket.");
+            cleanupWebSocket();
+        }, 4000);
+    } else {
+        cleanupWebSocket();
+    }
+}
+
+function cleanupWebSocket() {
+    if (stopSafetyTimer) {
+        clearTimeout(stopSafetyTimer);
+        stopSafetyTimer = null;
+    }
+
+    if (pcmRecorder) {
+        pcmRecorder.stop();
+        pcmRecorder = null;
+    }
+
+    if (websocket) {
+        try {
+            websocket.close();
+        } catch (e) {}
         websocket = null;
     }
+
+    isStopping = false;
+    btnStart.disabled = false;
+    btnStop.disabled = true;
     updateWsStatus(false, "Disconnected");
+    updateMicStatus(false, "Microphone Idle");
     activeSessionId = null;
 }
 

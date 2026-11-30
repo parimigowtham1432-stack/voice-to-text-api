@@ -183,6 +183,17 @@ class LiveManager:
         session.total_bytes += len(audio_chunk)
         await session.provider.send_audio(audio_chunk)
 
+    async def flush_audio_end(self, session_id: str) -> None:
+        """Signal upstream audio stream end to flush remaining model output."""
+        session = self._sessions.get(session_id)
+        if not session or not session.is_active:
+            return
+        logger.info("Signaling audio_stream_end for session '%s'", session_id)
+        try:
+            await session.provider.send_audio_stream_end()
+        except Exception as exc:
+            logger.debug("Notice on provider flush_audio_end for %s: %s", session_id, exc)
+
     async def close_session(self, session_id: str, reason: str = "Client disconnected") -> None:
         """Safely close and clean up a live session."""
         async with self._lock:

@@ -9,6 +9,10 @@ from app.main import app
 from app.interfaces.live_provider import BaseLiveAudioProvider
 from app.schemas.live_audio import LiveTranslationEvent
 from app.services.live_manager import LiveManager, LiveSession, get_live_manager
+from app.providers.gemini_live_provider import (
+    GeminiLiveProvider,
+    extract_completed_sentences,
+)
 from app.core.exceptions import (
     LiveAudioError,
     LiveSessionLimitError,
@@ -23,6 +27,7 @@ class MockLiveProvider(BaseLiveAudioProvider):
     def __init__(self, fail_connect: bool = False):
         self._fail_connect = fail_connect
         self._connected = False
+        self._stream_ended = False
         self._sent_chunks = []
         self._event_queue = asyncio.Queue()
 
@@ -53,6 +58,9 @@ class MockLiveProvider(BaseLiveAudioProvider):
             raise LiveAudioError("Not connected")
         self._sent_chunks.append(audio_chunk)
 
+    async def send_audio_stream_end(self) -> None:
+        self._stream_ended = True
+
     async def receive_events(self):
         while self._connected:
             try:
@@ -75,12 +83,109 @@ class MockLiveProvider(BaseLiveAudioProvider):
 
 
 # =========================================================================
+# Unit Tests for Sentence Splitting & Deduplication
+# =========================================================================
+
+def test_extract_completed_sentences_partial_and_final():
+    """Verify sentences ending with punctuation are separated from in-progress tails."""
+    # 1. In-progress text without sentence punctuation
+    completed, remainder = extract_completed_sentences("Today I spent 2000 rupees")
+    assert completed == []
+    assert remainder == "Today I spent 2000 rupees"
+
+    # 2. Single complete sentence
+    completed, remainder = extract_completed_sentences("Today I spent 2000 rupees.")
+    assert completed == ["Today I spent 2000 rupees."]
+    assert remainder == ""
+
+    # 3. Complete sentence followed by in-progress second sentence
+    completed, remainder = extract_completed_sentences(
+        "Hello world. Today I spent two thousand"
+    )
+    assert completed == ["Hello world."]
+    assert remainder == "Today I spent two thousand"
+
+    # 4. Decimals (e.g. 2.5) are preserved and not split into fake sentences
+    completed, remainder = extract_completed_sentences(
+        "Model version 2.5 is fast. Next sentence"
+    )
+    assert completed == ["Model version 2.5 is fast."]
+    assert remainder == "Next sentence"
+
+    # 5. On final stop signal (is_final_signal=True), unpunctuated tail is finalized
+    completed, remainder = extract_completed_sentences(
+        "Spoken words without period", is_final_signal=True
+    )
+    assert completed == ["Spoken words without period"]
+    assert remainder == ""
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_provider_accumulation_and_deduplication():
+    """Verify delta accumulation into full sentences and deduplication of repeated final events."""
+    from google.genai import types
+
+    provider = GeminiLiveProvider(api_key="test_key_non_empty")
+    provider._session = MagicMock()
+    provider._is_connected = True
+
+    # Msg 1: streaming delta "Today I" (partial)
+    msg1 = MagicMock()
+    msg1.server_content.interim_input_transcription = None
+    msg1.server_content.input_transcription = types.Transcription(text="ఈరోజు", language_code="te")
+    msg1.server_content.output_transcription = types.Transcription(text="Today I", finished=None)
+    msg1.server_content.model_turn = None
+    msg1.server_content.turn_complete = False
+    msg1.server_content.generation_complete = False
+
+    # Msg 2: streaming delta " spent 2000 rupees." with turn_complete=True (final)
+    msg2 = MagicMock()
+    msg2.server_content.interim_input_transcription = None
+    msg2.server_content.input_transcription = types.Transcription(text=" ఖర్చు చేశాను.", language_code="te")
+    msg2.server_content.output_transcription = types.Transcription(text=" spent 2000 rupees.", finished=True)
+    msg2.server_content.model_turn = None
+    msg2.server_content.turn_complete = True
+    msg2.server_content.generation_complete = True
+
+    # Msg 3: Repeated turn_complete signal with empty content (should be deduplicated)
+    msg3 = MagicMock()
+    msg3.server_content.interim_input_transcription = None
+    msg3.server_content.input_transcription = None
+    msg3.server_content.output_transcription = None
+    msg3.server_content.model_turn = None
+    msg3.server_content.turn_complete = True
+    msg3.server_content.generation_complete = True
+
+    async def fake_receive():
+        for m in [msg1, msg2, msg3]:
+            yield m
+
+    provider._session.receive = fake_receive
+
+    events = []
+    async for ev in provider.receive_events():
+        events.append(ev)
+
+    partials = [e for e in events if e.status == "partial"]
+    finals = [e for e in events if e.status == "final"]
+
+    # Partial contains the accumulated text so far, not a broken fragment
+    assert len(partials) >= 1
+    assert partials[0].text == "Today I"
+
+    # Final contains the full completed sentence
+    assert len(finals) == 1
+    assert finals[0].text == "Today I spent 2000 rupees."
+    assert finals[0].source_language == "Telugu"
+
+
+# =========================================================================
 # Unit Tests for LiveManager
 # =========================================================================
 
 @pytest.mark.asyncio
 async def test_live_manager_session_lifecycle():
-    """Verify session creation, audio pushing, and clean closure."""
+    """Verify session creation, audio pushing, flush, and clean closure."""
     manager = LiveManager()
     mock_provider = MockLiveProvider()
 
@@ -99,6 +204,10 @@ async def test_live_manager_session_lifecycle():
         await manager.push_audio("test-session-1", pcm_chunk)
         assert len(mock_provider._sent_chunks) == 1
         assert session.total_bytes == 3200
+
+        # Flush audio end
+        await manager.flush_audio_end("test-session-1")
+        assert mock_provider._stream_ended is True
 
         # Close session
         await manager.close_session("test-session-1", reason="Test ended")
@@ -164,7 +273,6 @@ def test_websocket_invalid_handshake():
     """Verify WebSocket rejection when handshake payload is invalid."""
     client = TestClient(app)
     with client.websocket_connect("/api/v1/audio/live") as websocket:
-        # Send non-JSON or invalid start message
         websocket.send_text("INVALID_NON_JSON")
         resp = websocket.receive_json()
         assert resp["type"] == "error"
@@ -238,8 +346,68 @@ def test_websocket_successful_session_and_events():
             assert event_2["text"] == "Hello this is final translation segment."
             assert event_2["original_text"] == "నమస్కారం"
 
-            # Step 6: Send stop message
+            # Step 6: Send stop message - flushes and receives session_ended
             websocket.send_json({"type": "stop"})
+            ended_resp = websocket.receive_json()
+            assert ended_resp["type"] == "session_ended"
+
+
+def test_websocket_stop_while_sentence_in_processing():
+    """Verify that stopping recording flushes remaining audio and pending final translation."""
+    mock_provider = MockLiveProvider()
+    live_manager = get_live_manager()
+
+    with patch.object(live_manager, "create_provider", return_value=mock_provider):
+        client = TestClient(app)
+        with client.websocket_connect("/api/v1/audio/live") as websocket:
+            websocket.send_json({
+                "type": "start",
+                "source_language": "auto",
+                "target_language": "English",
+            })
+            start_resp = websocket.receive_json()
+            assert start_resp["type"] == "session_started"
+
+            # Send PCM audio
+            websocket.send_bytes(b"\x00\x01" * 800)
+
+            # Send in-flight partial
+            mock_provider.simulate_event(
+                LiveTranslationEvent(
+                    type="translation",
+                    status="partial",
+                    source_language="Telugu",
+                    target_language="English",
+                    text="In progress sentence",
+                )
+            )
+            partial = websocket.receive_json()
+            assert partial["status"] == "partial"
+
+            # Simulate pending final translation arriving upon stream end
+            mock_provider.simulate_event(
+                LiveTranslationEvent(
+                    type="translation",
+                    status="final",
+                    source_language="Telugu",
+                    target_language="English",
+                    text="In progress sentence completed.",
+                )
+            )
+
+            # Client sends stop
+            websocket.send_json({"type": "stop"})
+
+            # Client receives the final completed translation
+            final_event = websocket.receive_json()
+            assert final_event["type"] == "translation"
+            assert final_event["status"] == "final"
+            assert final_event["text"] == "In progress sentence completed."
+
+            # Then receives session_ended
+            ended = websocket.receive_json()
+            assert ended["type"] == "session_ended"
+            assert mock_provider._stream_ended is True
 
 
 def test_websocket_provider_connection_failure():

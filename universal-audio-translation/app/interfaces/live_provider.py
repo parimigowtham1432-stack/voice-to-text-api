@@ -64,6 +64,15 @@ class BaseLiveAudioProvider(ABC):
         pass
 
     @abstractmethod
+    async def send_audio_stream_end(self) -> None:
+        """Signal to the upstream provider that audio input has ended.
+
+        Triggers upstream model to finish processing remaining buffered audio
+        and finalize all pending outputs.
+        """
+        pass
+
+    @abstractmethod
     async def receive_events(self) -> AsyncIterator[LiveTranslationEvent]:
         """Asynchronously stream translation events produced by the upstream provider.
 

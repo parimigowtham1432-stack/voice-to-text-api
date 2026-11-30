@@ -1,7 +1,8 @@
 """Google Gemini Live API real-time audio translation provider implementation."""
 
 import logging
-from typing import AsyncIterator, Dict, Any, Optional, List
+import re
+from typing import AsyncIterator, Dict, Any, Optional, List, Tuple
 import google.genai as genai
 from google.genai import types
 from google.genai.errors import APIError
@@ -86,6 +87,48 @@ def to_display_name(code: Optional[str]) -> str:
         return "Unknown"
     cleaned = code.strip().lower()
     return BCP47_TO_NAME.get(cleaned, code.capitalize())
+
+
+SENTENCE_PATTERN = re.compile(
+    r"(.+?(?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bProf)(?<!\bSr)(?<!\bJr)[.!?])(?:\s+|$)"
+)
+
+
+def extract_completed_sentences(
+    text: str, is_final_signal: bool = False
+) -> Tuple[List[str], str]:
+    """Extract complete sentences ending with punctuation from text stream.
+
+    Args:
+        text: Raw accumulated streaming text.
+        is_final_signal: True if upstream indicated turn or stream completion.
+
+    Returns:
+        Tuple: (list of completed sentences, remaining uncompleted tail)
+    """
+    if not text or not text.strip():
+        return [], ""
+
+    matches = list(SENTENCE_PATTERN.finditer(text))
+    if not matches:
+        if is_final_signal and text.strip():
+            return [text.strip()], ""
+        return [], text
+
+    completed: List[str] = []
+    last_end = 0
+    for m in matches:
+        # A sentence followed by more text or ending with punctuation is complete
+        if m.end() < len(text) or text.rstrip().endswith((".", "!", "?")) or is_final_signal:
+            completed.append(m.group(1).strip())
+            last_end = m.end()
+
+    remainder = text[last_end:].strip()
+    if is_final_signal and remainder:
+        completed.append(remainder)
+        remainder = ""
+
+    return completed, remainder
 
 
 class GeminiLiveProvider(BaseLiveAudioProvider):
@@ -248,13 +291,25 @@ class GeminiLiveProvider(BaseLiveAudioProvider):
             self._is_connected = False
             raise LiveAudioError("Failed to stream audio chunk to upstream model") from exc
 
+    async def send_audio_stream_end(self) -> None:
+        """Signal to the upstream Gemini Live session that audio input has finished."""
+        if not self.is_connected or self._session is None:
+            return
+        try:
+            logger.info("Sending audio_stream_end to Gemini Live session")
+            await self._session.send_realtime_input(audio_stream_end=True)
+        except Exception as exc:
+            logger.debug("Notice on send_audio_stream_end: %s", exc)
+
     async def receive_events(self) -> AsyncIterator[LiveTranslationEvent]:
-        """Stream translation events from Gemini Live session."""
+        """Stream translation events from Gemini Live session with full sentence completion."""
         if not self.is_connected or self._session is None:
             raise LiveAudioError("Live session is not connected", status_code=400)
 
         detected_source_lang = self._source_language
-        latest_input_transcript = ""
+        accumulated_translation = ""
+        accumulated_original = ""
+        last_emitted_final = ""
 
         try:
             async for msg in self._session.receive():
@@ -262,68 +317,130 @@ class GeminiLiveProvider(BaseLiveAudioProvider):
                 if not sc:
                     continue
 
-                # 1. Check for partial interim input speech recognition
-                if getattr(sc, "interim_input_transcription", None):
+                is_turn_complete = bool(getattr(sc, "turn_complete", False)) or bool(
+                    getattr(sc, "generation_complete", False)
+                )
+                is_output_finished = False
+
+                # 1. Update source language if present in metadata
+                for tr in [
+                    getattr(sc, "input_transcription", None),
+                    getattr(sc, "interim_input_transcription", None),
+                ]:
+                    if tr and getattr(tr, "language_code", None):
+                        detected_source_lang = to_display_name(tr.language_code)
+
+                # 2. Accumulate original speech input transcript
+                if getattr(sc, "input_transcription", None):
+                    final_in = sc.input_transcription
+                    if final_in.text:
+                        accumulated_original += final_in.text
+                    if getattr(final_in, "finished", False):
+                        is_output_finished = True
+
+                # 3. Accumulate output translation text
+                if getattr(sc, "output_transcription", None):
+                    out_tr = sc.output_transcription
+                    if out_tr.text:
+                        accumulated_translation += out_tr.text
+                    if getattr(out_tr, "finished", False):
+                        is_output_finished = True
+
+                # 4. Accumulate model turn parts (direct generation fallback)
+                if getattr(sc, "model_turn", None) and getattr(sc.model_turn, "parts", None):
+                    for part in sc.model_turn.parts:
+                        part_text = getattr(part, "text", None)
+                        if part_text:
+                            accumulated_translation += part_text
+
+                # Check if source language matches target language (e.g. English speech -> English)
+                is_same_language = (
+                    to_bcp47(detected_source_lang) == to_bcp47(self._target_language)
+                )
+                active_text = (
+                    accumulated_translation
+                    if accumulated_translation
+                    else (accumulated_original if is_same_language else "")
+                )
+
+                should_finalize = is_turn_complete or is_output_finished
+
+                # 5. Extract completed sentences and remaining streaming tail
+                completed_sentences, remainder = extract_completed_sentences(
+                    active_text, is_final_signal=should_finalize
+                )
+
+                # Emit each completed full sentence as FINAL
+                for sentence in completed_sentences:
+                    clean_sentence = sentence.strip()
+                    if clean_sentence and clean_sentence != last_emitted_final:
+                        yield LiveTranslationEvent(
+                            type="translation",
+                            status="final",
+                            source_language=detected_source_lang,
+                            target_language=self._target_language,
+                            text=clean_sentence,
+                            original_text=(
+                                accumulated_original.strip()
+                                if not is_same_language
+                                else None
+                            ),
+                        )
+                        last_emitted_final = clean_sentence
+
+                # Update the active accumulator with the remaining incomplete tail
+                if completed_sentences:
+                    accumulated_translation = remainder
+                    if is_same_language:
+                        accumulated_original = remainder
+
+                # 6. Emit PARTIAL preview for in-progress speech/sentence
+                if remainder.strip():
+                    yield LiveTranslationEvent(
+                        type="translation",
+                        status="partial",
+                        source_language=detected_source_lang,
+                        target_language=self._target_language,
+                        text=remainder.strip(),
+                        original_text=(
+                            accumulated_original.strip()
+                            if not is_same_language
+                            else None
+                        ),
+                    )
+                elif getattr(sc, "interim_input_transcription", None):
                     interim = sc.interim_input_transcription
                     if interim.text and interim.text.strip():
-                        if interim.language_code:
-                            detected_source_lang = to_display_name(interim.language_code)
+                        partial_preview = (
+                            accumulated_original + " " + interim.text
+                        ).strip()
                         yield LiveTranslationEvent(
                             type="translation",
                             status="partial",
                             source_language=detected_source_lang,
                             target_language=self._target_language,
-                            text=interim.text.strip(),
-                            original_text=interim.text.strip(),
+                            text=partial_preview,
+                            original_text=partial_preview,
                         )
 
-                # 2. Check for finalized input speech segment
-                if getattr(sc, "input_transcription", None):
-                    final_in = sc.input_transcription
-                    if final_in.text and final_in.text.strip():
-                        latest_input_transcript = final_in.text.strip()
-                        if final_in.language_code:
-                            detected_source_lang = to_display_name(final_in.language_code)
-
-                        # If source and target language are identical, emit translation as final
-                        if to_bcp47(detected_source_lang) == to_bcp47(self._target_language):
-                            yield LiveTranslationEvent(
-                                type="translation",
-                                status="final",
-                                source_language=detected_source_lang,
-                                target_language=self._target_language,
-                                text=latest_input_transcript,
-                                original_text=latest_input_transcript,
-                            )
-
-                # 3. Check for live output translation text from translation_config
-                if getattr(sc, "output_transcription", None):
-                    out_tr = sc.output_transcription
-                    if out_tr.text and out_tr.text.strip():
-                        is_final = bool(getattr(sc, "turn_complete", False))
-                        yield LiveTranslationEvent(
-                            type="translation",
-                            status="final" if is_final else "partial",
-                            source_language=detected_source_lang,
-                            target_language=self._target_language,
-                            text=out_tr.text.strip(),
-                            original_text=latest_input_transcript or None,
-                        )
-
-                # 4. Check for model_turn parts text (direct generation)
-                if getattr(sc, "model_turn", None) and getattr(sc.model_turn, "parts", None):
-                    for part in sc.model_turn.parts:
-                        part_text = getattr(part, "text", None)
-                        if part_text and part_text.strip():
-                            is_final = bool(getattr(sc, "turn_complete", False))
-                            yield LiveTranslationEvent(
-                                type="translation",
-                                status="final" if is_final else "partial",
-                                source_language=detected_source_lang,
-                                target_language=self._target_language,
-                                text=part_text.strip(),
-                                original_text=latest_input_transcript or None,
-                            )
+            # Flush any remaining unfinalized text upon clean receive loop completion
+            trailing_text = (
+                accumulated_translation
+                if accumulated_translation
+                else (accumulated_original if is_same_language else "")
+            ).strip()
+            if trailing_text and trailing_text != last_emitted_final:
+                yield LiveTranslationEvent(
+                    type="translation",
+                    status="final",
+                    source_language=detected_source_lang,
+                    target_language=self._target_language,
+                    text=trailing_text,
+                    original_text=(
+                        accumulated_original.strip() if not is_same_language else None
+                    ),
+                )
+                last_emitted_final = trailing_text
 
         except APIError as exc:
             sanitized = f"Gemini Live error during stream: {exc.message}"
@@ -331,7 +448,6 @@ class GeminiLiveProvider(BaseLiveAudioProvider):
             raise LiveAudioError(sanitized) from exc
         except Exception as exc:
             if not self._is_connected:
-                # Session was closed deliberately
                 return
             logger.error("Exception during Gemini Live event receive: %s", exc)
             raise LiveAudioError(f"Streaming error: {type(exc).__name__}") from exc
