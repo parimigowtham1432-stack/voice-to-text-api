@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Universal Live Voice-to-English Translation</title>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --primary-hover: #1d4ed8;
+            --bg: #0f172a;
+            --card-bg: #1e293b;
+            --text: #f8fafc;
+            --text-muted: #94a3b8;
+            --border: #334155;
+            --success: #10b981;
+            --danger: #ef4444;
+            --warning: #f59e0b;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 2rem 1rem;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 800px;
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+        }
+
+        header {
+            text-align: center;
+        }
+
+        h1 {
+            font-size: 1.875rem;
+            font-weight: 700;
+            margin-bottom: 0.5rem;
+            background: linear-gradient(to right, #60a5fa, #a78bfa);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        p.subtitle {
+            color: var(--text-muted);
+            font-size: 0.95rem;
+        }
+
+        .card {
+            background-color: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1.5rem;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2);
+        }
+
+        .controls-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1rem;
+            margin-bottom: 1.25rem;
+        }
+
+        @media (max-width: 600px) {
+            .controls-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .form-group {
+            display: flex;
+            flex-direction: column;
+            gap: 0.35rem;
+        }
+
+        label {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            font-weight: 500;
+        }
+
+        input, select {
+            background-color: #0f172a;
+            border: 1px solid var(--border);
+            color: var(--text);
+            padding: 0.6rem 0.8rem;
+            border-radius: 8px;
+            font-size: 0.95rem;
+            outline: none;
+            transition: border-color 0.15s;
+        }
+
+        input:focus, select:focus {
+            border-color: var(--primary);
+        }
+
+        .status-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0.75rem 1rem;
+            background-color: #0f172a;
+            border-radius: 8px;
+            margin-bottom: 1.25rem;
+            font-size: 0.85rem;
+        }
+
+        .status-indicator {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: var(--text-muted);
+        }
+
+        .dot.connected {
+            background-color: var(--success);
+            box-shadow: 0 0 8px var(--success);
+        }
+
+        .dot.recording {
+            background-color: var(--danger);
+            animation: pulse 1.2s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.5; transform: scale(1.15); }
+        }
+
+        .button-group {
+            display: flex;
+            gap: 1rem;
+        }
+
+        button {
+            flex: 1;
+            padding: 0.8rem 1.2rem;
+            border-radius: 8px;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.5rem;
+        }
+
+        .btn-start {
+            background-color: var(--primary);
+            color: white;
+        }
+
+        .btn-start:hover:not(:disabled) {
+            background-color: var(--primary-hover);
+        }
+
+        .btn-stop {
+            background-color: #334155;
+            color: var(--text);
+        }
+
+        .btn-stop:hover:not(:disabled) {
+            background-color: #475569;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .banner-partial {
+            background: linear-gradient(135deg, rgba(37, 99, 235, 0.1), rgba(167, 139, 250, 0.1));
+            border: 1px dashed #60a5fa;
+            border-radius: 8px;
+            padding: 1rem;
+            min-height: 70px;
+            display: flex;
+            flex-direction: column;
+            gap: 0.35rem;
+        }
+
+        .banner-partial .label {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: #93c5fd;
+            font-weight: 600;
+        }
+
+        .banner-partial .text {
+            font-size: 1.15rem;
+            color: #ffffff;
+            font-weight: 500;
+            line-height: 1.4;
+        }
+
+        .history-section {
+            margin-top: 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.75rem;
+            max-height: 380px;
+            overflow-y: auto;
+            padding-right: 0.25rem;
+        }
+
+        .history-item {
+            background-color: #0f172a;
+            border-left: 3px solid var(--success);
+            padding: 0.75rem 1rem;
+            border-radius: 0 8px 8px 0;
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+
+        .history-header {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.75rem;
+            color: var(--text-muted);
+        }
+
+        .history-text {
+            font-size: 1rem;
+            color: #f1f5f9;
+        }
+
+        .history-original {
+            font-size: 0.8rem;
+            color: #94a3b8;
+            font-style: italic;
+        }
+
+        .error-banner {
+            display: none;
+            background-color: rgba(239, 68, 68, 0.15);
+            border: 1px solid var(--danger);
+            color: #fca5a5;
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🎙️ Universal Live Audio Translation</h1>
+            <p class="subtitle">Real-time voice-to-English translation powered by Google Gemini Live</p>
+        </header>
+
+        <div class="card">
+            <div id="errorBanner" class="error-banner"></div>
+
+            <div class="controls-grid">
+                <div class="form-group">
+                    <label for="serverUrl">Backend WebSocket Endpoint</label>
+                    <input type="text" id="serverUrl" value="ws://localhost:8000/api/v1/audio/live">
+                </div>
+                <div class="form-group">
+                    <label for="sourceLang">Spoken Source Language</label>
+                    <select id="sourceLang">
+                        <option value="auto" selected>Auto-detect (Telugu / Hindi / etc.)</option>
+                        <option value="Telugu">Telugu (తెలుగు)</option>
+                        <option value="Hindi">Hindi (हिन्दी)</option>
+                        <option value="Tamil">Tamil (தமிழ்)</option>
+                        <option value="Kannada">Kannada (ಕನ್ನಡ)</option>
+                        <option value="Marathi">Marathi (मराठी)</option>
+                        <option value="Spanish">Spanish (Español)</option>
+                        <option value="English">English</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="status-bar">
+                <div class="status-indicator">
+                    <div id="wsDot" class="dot"></div>
+                    <span id="wsStatus">Disconnected</span>
+                </div>
+                <div class="status-indicator">
+                    <div id="micDot" class="dot"></div>
+                    <span id="micStatus">Microphone Idle</span>
+                </div>
+            </div>
+
+            <div class="button-group">
+                <button id="btnStart" class="btn-start" onclick="startStreaming()">
+                    <span>▶️ Start Speaking</span>
+                </button>
+                <button id="btnStop" class="btn-stop" onclick="stopStreaming()" disabled>
+                    <span>⏹️ Stop Recording</span>
+                </button>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="banner-partial">
+                <div class="label">Live Translation (Streaming)</div>
+                <div id="partialText" class="text">Click "Start Speaking" and speak continuously into your microphone...</div>
+            </div>
+
+            <div style="margin-top: 1.5rem; display: flex; justify-content: space-between; align-items: center;">
+                <h3 style="font-size: 0.95rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Finalized Translation Segments</h3>
+                <button style="flex: 0; padding: 0.25rem 0.6rem; font-size: 0.75rem; background: #334155; color: #94a3b8;" onclick="clearHistory()">Clear</button>
+            </div>
+
+            <div id="historyList" class="history-section">
+                <!-- Finalized segments appear here dynamically -->
+            </div>
+        </div>
+    </div>
+
+    <script src="pcm_recorder.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>

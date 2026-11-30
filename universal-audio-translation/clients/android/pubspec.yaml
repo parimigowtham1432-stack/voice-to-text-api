@@ -1,0 +1,22 @@
+name: universal_live_audio_translation
+description: Real-time Live Voice-to-English translation Android client for Universal Audio Translation API.
+version: 1.0.0+1
+publish_to: "none"
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  web_socket_channel: ^3.0.1
+  permission_handler: ^11.3.1
+  record: ^5.1.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

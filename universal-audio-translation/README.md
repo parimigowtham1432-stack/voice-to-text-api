@@ -431,3 +431,143 @@ When configured with `timeout=60`, the SDK calculated `timeout = 60 / 1000.0 = 0
 1. Passed `timeout_ms = float(self._timeout_seconds * 1000.0)` into `types.HttpOptions(timeout=...)`.
 2. Updated the active model to `gemini-3.1-flash-lite` (since `gemini-2.5-flash` is deprecated by Google and returns 404, while `gemini-3.8-flash` experiences transient high demand).
 3. Added diagnostic network checks (`diagnose_network_transport()`) in `app/providers/gemini_provider.py` and incorporated connection metrics into `/api/v1/health`.
+
+---
+
+## 🎙️ Stage 3: Real-Time Live Voice-to-English Translation
+
+The platform features real-time, bidirectional live voice translation over WebSocket, supporting low-latency streaming of spoken audio (e.g. Telugu, Hindi, Tamil, Kannada, Marathi, Spanish) into English text for Web and Android clients.
+
+### 1. Architecture Overview
+
+```text
+  [ Browser Client (Web Audio API) ]       [ Android App (Flutter / Dart) ]
+                  |                                      |
+                  |  16kHz Mono 16-bit PCM Audio Chunks  |
+                  +------------------+-------------------+
+                                     |
+                                     v
+                 [ FastAPI WebSocket: /api/v1/audio/live ]
+                                     |
+                                     v
+                           [ LiveSessionManager ]
+                                     |
+                                     v
+                           [ GeminiLiveProvider ]
+                     (google-genai client.aio.live)
+                                     |
+                  Bi-Directional WebSocket (v1alpha)
+                                     |
+                                     v
+               [ Google Gemini Live Model: gemini-3.5-live-translate-preview ]
+                                     |
+                      Streaming Real-Time Events
+                     (Partial & Final English Text)
+```
+
+### 2. WebSocket Protocol (`/api/v1/audio/live`)
+
+#### Step 1: Handshake
+Client opens a WebSocket connection to `ws://localhost:8000/api/v1/audio/live` and sends an initial JSON configuration message:
+```json
+{
+  "type": "start",
+  "source_language": "auto",
+  "target_language": "English"
+}
+```
+
+#### Step 2: Session Confirmation
+Server confirms session readiness:
+```json
+{
+  "type": "session_started",
+  "session_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+}
+```
+
+#### Step 3: Audio Streaming
+Client streams raw binary PCM audio chunks:
+- **Encoding**: Linear PCM, 16-bit signed integer little-endian
+- **Sample Rate**: 16,000 Hz (16 kHz)
+- **Channels**: 1 (Mono)
+- **Chunk Cadence**: ~100 ms (~3,200 bytes per chunk)
+- **MIME type**: `audio/pcm;rate=16000`
+
+#### Step 4: Real-Time Translation Events
+Server streams back JSON translation events:
+
+**Partial In-Progress Translation:**
+```json
+{
+  "type": "translation",
+  "status": "partial",
+  "source_language": "Telugu",
+  "target_language": "English",
+  "text": "Today I spent",
+  "original_text": "ఈరోజు నేను"
+}
+```
+
+**Finalized Segment:**
+```json
+{
+  "type": "translation",
+  "status": "final",
+  "source_language": "Telugu",
+  "target_language": "English",
+  "text": "Today I spent two thousand rupees.",
+  "original_text": "ఈరోజు నేను రెండు వేల రూపాయలు ఖర్చు చేశాను."
+}
+```
+
+#### Step 5: Termination
+Client can send `{"type": "stop"}` or close the WebSocket. The server cleans up resources and emits:
+```json
+{
+  "type": "session_ended",
+  "session_id": "...",
+  "reason": "Client disconnected"
+}
+```
+
+---
+
+### 3. Client Applications
+
+#### Web Browser Client (`clients/web/`)
+- Located at [clients/web/index.html](file:///d:/voice%20to%20text%20api/universal-audio-translation/clients/web/index.html).
+- Uses standard Web Audio API and `AudioContext` to record microphone audio, downsample to 16 kHz mono, and convert Float32 to 16-bit PCM.
+- Accessible directly at `http://localhost:8000/client` when running the backend.
+
+#### Android Client (`clients/android/`)
+- Located at [clients/android/](file:///d:/voice%20to%20text%20api/universal-audio-translation/clients/android/).
+- Built using **Flutter and Dart** with `record` and `web_socket_channel`.
+- Pre-configured with microphone permissions in `AndroidManifest.xml`.
+- Uses `ws://10.0.2.2:8000/api/v1/audio/live` for standard Android emulator loopback.
+
+---
+
+### 4. Configuration & Model Selection
+
+| Environment Variable | Default Value | Description |
+| :--- | :--- | :--- |
+| `LIVE_PROVIDER` | `gemini` | Active live streaming AI provider |
+| `GEMINI_LIVE_MODEL` | `gemini-3.5-live-translate-preview` | Model supporting `bidiGenerateContent` |
+| `LIVE_AUDIO_SAMPLE_RATE` | `16000` | Sample rate in Hz (16 kHz) |
+| `LIVE_AUDIO_CHANNELS` | `1` | Channels count (1 = mono) |
+| `LIVE_AUDIO_CHUNK_DURATION_MS` | `100` | Target chunk duration in ms |
+| `LIVE_MAX_SESSION_SECONDS` | `600` | Maximum session duration (10 min) |
+| `MAX_AUDIO_CHUNK_SIZE_BYTES` | `65536` | Maximum single frame buffer limit (64 KB) |
+| `MAX_CONCURRENT_LIVE_SESSIONS` | `20` | Server-wide concurrent live session cap |
+
+> [!IMPORTANT]
+> The Live API requires Gemini `v1alpha` WebSocket endpoints with models supporting the `bidiGenerateContent` method (such as `gemini-3.5-live-translate-preview`). File-based endpoints continue using `gemini-3.1-flash-lite`.
+
+---
+
+### 5. Troubleshooting & Considerations
+
+- **Microphone Permissions**: Ensure browser or Android OS microphone permissions are allowed.
+- **Audio Format**: Only 16-bit linear PCM at 16,000 Hz mono is accepted. Do not send compressed MP3/WAV headers in binary stream.
+- **Pricing & Quotas**: Live bidirectional sessions consume Gemini tokens in real-time. Sessions automatically terminate after `LIVE_MAX_SESSION_SECONDS` to prevent runaway costs.

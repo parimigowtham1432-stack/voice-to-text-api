@@ -27,6 +27,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     logger.info("Starting %s v%s in %s mode", settings.APP_NAME, settings.APP_VERSION, settings.APP_ENV)
     logger.info("Default AI Provider: %s (Gemini model: %s)", settings.DEFAULT_AUDIO_PROVIDER, settings.GEMINI_MODEL)
+    logger.info("Live AI Provider: %s (Live model: %s)", settings.LIVE_PROVIDER, settings.GEMINI_LIVE_MODEL)
     yield
     logger.info("Shutting down %s...", settings.APP_NAME)
 
@@ -129,6 +130,14 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
 # Include API v1 Router
 app.include_router(api_v1_router, prefix="/api/v1")
 
+# Mount web client if directory exists
+import os
+from fastapi.staticfiles import StaticFiles
+
+web_client_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "clients", "web")
+if os.path.isdir(web_client_dir):
+    app.mount("/client", StaticFiles(directory=web_client_dir, html=True), name="web_client")
+
 
 @app.get("/", include_in_schema=False)
 async def root():
@@ -137,6 +146,8 @@ async def root():
         "name": settings.APP_NAME,
         "version": settings.APP_VERSION,
         "docs": "/docs",
+        "web_client": "/client",
+        "live_websocket": "/api/v1/audio/live",
         "health": "/api/v1/health",
         "capabilities": "/api/v1/capabilities",
         "models": "/api/v1/models",

@@ -36,6 +36,17 @@ class Settings(BaseSettings):
     # Audio Constraints
     MAX_AUDIO_SIZE_BYTES: int = 25 * 1024 * 1024  # 25 MB
 
+    # Live Real-Time Streaming Configuration
+    LIVE_PROVIDER: str = "gemini"
+    GEMINI_LIVE_MODEL: str = "gemini-3.5-live-translate-preview"
+    LIVE_AUDIO_SAMPLE_RATE: int = 16000
+    LIVE_AUDIO_CHANNELS: int = 1
+    LIVE_AUDIO_CHUNK_DURATION_MS: int = 100
+    LIVE_MAX_SESSION_SECONDS: int = 600
+    MAX_AUDIO_CHUNK_SIZE_BYTES: int = 65536  # 64 KB per chunk
+    MAX_CONCURRENT_LIVE_SESSIONS: int = 20
+    ALLOWED_ORIGINS: list[str] = ["*"]
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
