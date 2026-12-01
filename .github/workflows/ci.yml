@@ -52,7 +52,6 @@ jobs:
       - name: Run Pytest Suite
         working-directory: ${{ steps.proj.outputs.dir }}
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DEFAULT_AUDIO_PROVIDER: gemini
           GEMINI_MODEL: gemini-3.1-flash-lite
         run: |
